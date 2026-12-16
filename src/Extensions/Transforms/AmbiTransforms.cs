@@ -9,7 +9,38 @@ using UnityEngine.Jobs;
 
 namespace AmbiECS.Extensions;
 
-// p3 todo: can't put my finger, but I don't like how the JobHandle pipe is structured here.
+public readonly struct TransformResolution : IAmbiDependency
+{
+    static JobHandle IAmbiDependency.Schedule(AmbiScheduleContext context)
+    {
+        if (AmbiTransform.IsEmpty)
+            return default;
+
+        // csharpier-ignore
+        JobHandle read = new ReadTransformsJob
+        {
+            Positions     = AmbiTransform.ReadPositions,
+            Rotations     = AmbiTransform.ReadRotations,
+            LocalToWorlds = AmbiTransform.ReadLocalToWorlds,
+        }.ScheduleReadOnly(AmbiTransform.Transforms, 32);
+
+        // csharpier-ignore
+        return new ResolveTransformsJob
+        {
+            Rows              = AmbiTransform.Lookup,
+            Leaders           = AmbiTransform.Leaders,
+            ReadPositions     = AmbiTransform.ReadPositions,
+            ReadRotations     = AmbiTransform.ReadRotations,
+            ReadLocalToWorlds = AmbiTransform.ReadLocalToWorlds,
+
+            Positions         = AmbiTransform.Positions,
+            Rotations         = AmbiTransform.Rotations,
+            LocalToWorlds     = AmbiTransform.LocalToWorlds,
+            Follows           = AmbiTransform.Follows,
+        }.Schedule(AmbiTransform.RowCount, 64, read);
+    }
+}
+
 [NoAutoStaticsCleanup]
 public static partial class AmbiTransformHandler
 {
@@ -17,9 +48,6 @@ public static partial class AmbiTransformHandler
         AmbiTransform.CACHE_BUDGET
     );
     static readonly Scheduling _scheduling = new();
-
-    static JobHandle _resolved;
-    static bool _resolvedThisFrame;
 
     public static AmbiTransform Acquire(Transform transform)
     {
@@ -48,48 +76,11 @@ public static partial class AmbiTransformHandler
             row.Holders--;
     }
 
-    public static JobHandle Resolved
-    {
-        get
-        {
-            if (_resolvedThisFrame)
-                return _resolved;
-
-            _resolvedThisFrame = true;
-
-            if (AmbiTransform.IsEmpty)
-                return _resolved = default;
-
-            // csharpier-ignore
-            JobHandle read = new ReadTransformsJob
-            {
-                Positions     = AmbiTransform.ReadPositions,
-                Rotations     = AmbiTransform.ReadRotations,
-                LocalToWorlds = AmbiTransform.ReadLocalToWorlds,
-            }.ScheduleReadOnly(AmbiTransform.Transforms, 32);
-
-            // csharpier-ignore
-            return _resolved = new ResolveTransformsJob
-            {
-                Rows              = AmbiTransform.Lookup,
-                Leaders           = AmbiTransform.Leaders,
-                ReadPositions     = AmbiTransform.ReadPositions,
-                ReadRotations     = AmbiTransform.ReadRotations,
-                ReadLocalToWorlds = AmbiTransform.ReadLocalToWorlds,
-
-                Positions         = AmbiTransform.Positions,
-                Rotations         = AmbiTransform.Rotations,
-                LocalToWorlds     = AmbiTransform.LocalToWorlds,
-                Follows           = AmbiTransform.Follows,
-            }.Schedule(AmbiTransform.RowCount, 64, read);
-        }
-    }
-
     // csharpier-ignore
-    public static JobHandle GatherPositions(NativeArray<AmbiHandle> handles, int count, NativeArray<float3> positions, JobHandle dependency = default)
+    public static JobHandle GatherPositions(JobHandle transforms, NativeArray<AmbiHandle> handles, int count, NativeArray<float3> positions)
     {
         if (count == 0 || AmbiTransform.IsEmpty)
-            return dependency;
+            return transforms;
 
         return new GatherPositionsJob
         {
@@ -98,14 +89,14 @@ public static partial class AmbiTransformHandler
             RowPositions  = AmbiTransform.Positions,
 
             Positions     = positions,
-        }.Schedule(count, 64, JobHandle.CombineDependencies(Resolved, dependency));
+        }.Schedule(count, 64, transforms);
     }
 
     // csharpier-ignore
-    public static JobHandle GatherLocalToWorlds(NativeArray<AmbiHandle> handles, int count, NativeArray<float4x4> localToWorlds, JobHandle dependency = default)
+    public static JobHandle GatherLocalToWorlds(JobHandle transforms, NativeArray<AmbiHandle> handles, int count, NativeArray<float4x4> localToWorlds)
     {
         if (count == 0 || AmbiTransform.IsEmpty)
-            return dependency;
+            return transforms;
 
         return new GatherLocalToWorldsJob
         {
@@ -114,7 +105,7 @@ public static partial class AmbiTransformHandler
             RowLocalToWorlds = AmbiTransform.LocalToWorlds,
 
             LocalToWorlds    = localToWorlds,
-        }.Schedule(count, 64, JobHandle.CombineDependencies(Resolved, dependency));
+        }.Schedule(count, 64, transforms);
     }
 
     // creates garbage
@@ -147,15 +138,13 @@ public static partial class AmbiTransformHandler
 
     sealed class Scheduling : IAmbiSystem
     {
-        public void BeforeFlush() => _resolvedThisFrame = false;
-
         // csharpier-ignore
-        public JobHandle Schedule()
+        public JobHandle Schedule(AmbiScheduleContext context)
         {
-            JobHandle resolved = Resolved;
+            JobHandle resolved = context.Require<TransformResolution>();
 
             if (AmbiTransform.DrivenCount == 0)
-                return resolved;
+                return default;
 
             return new WriteDrivenTransformsJob
             {

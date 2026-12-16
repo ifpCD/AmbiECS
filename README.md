@@ -38,10 +38,25 @@ The tradeoff is inherent buffer declaration and synchronization boilerplate, whi
 - `AmbiTransform` gives shared, parallel access to transforms.
 - `IAmbiSystem` is the interface to implement in order to schedule jobs each frame, with optional callbacks before the flush, after it, and after scheduling.
 
+## Sharing jobs between systems
+
+During scheduling, `context.Require<T>()` schedules a dependency on its first request and returns the same Unity `JobHandle` to every caller that frame. The transform extension uses this to share one transform read and resolution pass with systems that consume the resolved columns.
+
+```cs
+public JobHandle Schedule(AmbiScheduleContext context)
+{
+    JobHandle transforms = context.Require<TransformResolution>();
+    return AmbiTransformHandler.GatherPositions(transforms, handles, count, positions);
+}
+```
+
+To share another computation, implement `IAmbiDependency` with a `static JobHandle Schedule(AmbiScheduleContext context)` method. It can require other dependencies through the same context. No subscription is needed for the dependency itself. Use a subscribed system for work that must run every frame.
+
+The scheduler includes shared handles in frame completion. Pass each handle to the jobs that read its results and return the final handle covering your system's own jobs. Subscription order alone does not order jobs.
+
 ## Caveats
 
 a `Readback` `ReadOnlySpan<T>` reference is only valid until the next flush.  
-The scheduler subsystem architecture, including inter-dependency chaining is not fully figured out yet.  
 Same frame OOP readback can only occur in `IAmbiSystem.PostScheduleUpdate` or `LateUpdate`
 
 ## Implementation

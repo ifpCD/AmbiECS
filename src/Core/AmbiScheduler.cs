@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Unity.Jobs;
 using Unity.Profiling;
 using Unity.Scripting.LifecycleManagement;
@@ -9,12 +10,10 @@ namespace AmbiECS;
 
 public interface IAmbiSystem
 {
-    // JobHandle Resolved { get; }
-
     void BeforeFlush() { } // Final OOP Registration/Deregistration
     void AfterFlush() { } // Data-Oriented Row Processing, ie. counts/offsets: rows are final, the graph is idle.
 
-    JobHandle Schedule();
+    JobHandle Schedule(AmbiScheduleContext context);
 
     void PostScheduleUpdate() { } // OOP Readback in the same frame before LateUpdate, the graph is actively running.
 }
@@ -33,9 +32,7 @@ public interface IAmbiSystem
 // One issue of deferred sync approach is that any kind of introspection into the ECS DOD state from an arbitrary thread at a random time will require us to pre-emptively complete the entire graph
 //
 // EarlyUpdate Force Finish Last Scheduled Graph -> Main Thread Update Loop -> Every IAmbiSystem.BeforeFlush() -> AmbiScheduler.Flush()
-// -> Every IAmbiSystem.AfterFlush() -> Every IAmbiSystem.Schedule() -> Every IAmbiSystem.PostScheduleUpdate(); and so on
-//
-// TODO: figure out a better inter-system JobHandle chaining pattern.
+// -> Every IAmbiSystem.AfterFlush() -> Every IAmbiSystem.Schedule(context) -> Every IAmbiSystem.PostScheduleUpdate(); and so on
 [NoAutoStaticsCleanup]
 public static partial class AmbiScheduler
 {
@@ -50,6 +47,7 @@ public static partial class AmbiScheduler
     static readonly ProfilerMarker ScheduleMarker = new("Ambi.Schedule");
     static readonly ProfilerMarker PostScheduleMarker = new("Ambi.PostScheduleUpdate");
 
+    static readonly Dictionary<Type, JobHandle?> _dependencies = new();
     static JobHandle _inFlight;
     static bool _busy;
     static bool _deferring;
@@ -100,6 +98,9 @@ public static partial class AmbiScheduler
         _busy = false;
     }
 
+    // Shared work belongs to the frame even if its requesting system returns no jobs.
+    internal static void Track(JobHandle handle) => _inFlight = JobHandle.CombineDependencies(_inFlight, handle);
+
     internal static void Enlist(Action depart, Action arrive, Action dispose)
     {
         if (_registryCount == _registries.Length)
@@ -125,10 +126,12 @@ public static partial class AmbiScheduler
         using (AfterFlushMarker.Auto())
             Each(static system => system.AfterFlush());
 
-        using (ScheduleMarker.Auto())
-            Each(static system => _inFlight = JobHandle.CombineDependencies(_inFlight, system.Schedule()));
-
         _busy = true;
+        using (ScheduleMarker.Auto())
+        {
+            _dependencies.Clear();
+            Each(static system => Track(system.Schedule(new AmbiScheduleContext(_dependencies))));
+        }
 
         // scheduled jobs sit in this thread's batch until flushed: start the graph now, not at the next engine flush
         JobHandle.ScheduleBatchedJobs();
